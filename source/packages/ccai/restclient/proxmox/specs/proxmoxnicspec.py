@@ -45,14 +45,21 @@ class ProxmoxNicSpec:
         self.firewall = firewall
         return
 
-    def to_config_value(self) -> str:
+    def to_config_value(self, *, macaddr: Optional[str] = None) -> str:
         """
             Render the NIC into the Proxmox VM config value string.
 
+            :param macaddr: Optional MAC address to keep; rendered in the
+                stored ``<model>=<macaddr>`` form.  Without it Proxmox
+                generates a new random MAC.
+
             :returns: A config value of the form
-                ``<model>,bridge=<bridge>[,tag=<vlan>][,firewall=1]``.
+                ``<model>[=<macaddr>],bridge=<bridge>[,tag=<vlan>][,firewall=1]``.
         """
-        parts = ["{},bridge={}".format(self.model, self.bridge)]
+        head = self.model
+        if macaddr is not None and len(macaddr) > 0:
+            head = "{}={}".format(self.model, macaddr)
+        parts = ["{},bridge={}".format(head, self.bridge)]
         if self.vlan_tag is not None:
             parts.append("tag={}".format(self.vlan_tag))
         if self.firewall is True:

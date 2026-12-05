@@ -15,7 +15,7 @@ __credits__ = []
 import os
 import time
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ccai.errors.exceptions import SemanticError
 
@@ -25,8 +25,14 @@ from ccai.restclient.proxmox.aspectsproxmox import (
     AspectsProxmox, DEFAULT_PROXMOX_ASPECTS
 )
 from ccai.restclient.proxmox.apigroups.groupsupport import (
-    compose_leaf, extract_data, extract_data_list, raise_for_status,
-    require_node_name, require_vmid
+    compose_leaf, extract_data, extract_data_list, is_missing_guest_config,
+    raise_for_status, require_node_name, require_vmid, upid_node_name
+)
+from ccai.restclient.proxmox.exceptions.proxmoxresponseerror import (
+    ProxmoxResponseError
+)
+from ccai.restclient.proxmox.exceptions.proxmoxslotconflicterror import (
+    ProxmoxSlotConflictError
 )
 from ccai.restclient.proxmox.model.proxmoxtaskhandle import ProxmoxTaskHandle
 from ccai.restclient.proxmox.model.proxmoxvmstatus import ProxmoxVmStatus
@@ -42,23 +48,136 @@ def build_task_handle(*, client: Any, node_name: str,
         Build a :class:`ProxmoxTaskHandle` from a Proxmox response whose
         ``data`` member carries a UPID.
 
+        The task is polled on the node named in the UPID, which is where the
+        worker runs and its task log lives; ``node_name`` (the node the
+        request was sent to) is used only when the UPID cannot be parsed.
+
         :param client: The owning :class:`ProxmoxClient`.
-        :param node_name: The node the task is running on.
+        :param node_name: The node the request was sent to.
         :param response: The :class:`requests.Response` from an async call.
         :param action: A short description of the attempted action.
 
         :returns: A :class:`ProxmoxTaskHandle` bound to the returned UPID.
 
-        :raises: :class:`SemanticError` when no UPID was returned.
+        :raises: :class:`ProxmoxResponseError` when no UPID was returned.
     """
     upid = extract_data(response=response, action=action)
     if upid is None or not isinstance(upid, str) or len(upid) == 0:
         err_msg_lines = ["Proxmox async call returned no UPID."]
         err_msg_lines.append("ACTION: {}".format(action))
         err_msg = os.linesep.join(err_msg_lines)
-        raise SemanticError(err_msg)
+        raise ProxmoxResponseError(err_msg)
 
-    rtnval = ProxmoxTaskHandle(upid=upid, node_name=node_name, client=client)
+    task_node = upid_node_name(upid=upid)
+    if task_node is None:
+        task_node = node_name
+
+    rtnval = ProxmoxTaskHandle(upid=upid, node_name=task_node, client=client)
+    return rtnval
+
+
+# Keys of the Proxmox ``netN`` property string.  A leading ``<model>=<mac>``
+# pair uses the model name as its key and is recognised by not being one of
+# these.
+_NIC_OPTION_KEYS = ("model", "bridge", "firewall", "link_down", "macaddr",
+                    "mtu", "queues", "rate", "tag", "trunks")
+
+
+def parse_nic_config(*, value: str) -> Dict[str, str]:
+    """
+        Parse a stored Proxmox ``netN`` value into its fields.
+
+        Proxmox stores a NIC as ``<model>=<macaddr>,bridge=<bridge>[,...]``
+        (or ``model=<model>,macaddr=...``, or a bare ``<model>``).  The
+        result always uses the ``model`` and ``macaddr`` keys.
+
+        :param value: The stored ``netN`` value.
+
+        :returns: A dict of the NIC fields (``model``, ``macaddr``,
+            ``bridge``, ``tag``, ``firewall`` ...), values as strings.
+    """
+    rtnval: Dict[str, str] = {}
+    for token in str(value).split(","):
+        token = token.strip()
+        if len(token) == 0:
+            continue
+        if "=" not in token:
+            rtnval["model"] = token
+            continue
+        key, field_value = token.split("=", 1)
+        if key in _NIC_OPTION_KEYS:
+            rtnval[key] = field_value
+        else:
+            rtnval["model"] = key
+            rtnval["macaddr"] = field_value
+    return rtnval
+
+
+def nic_config_matches(*, fields: Dict[str, str],
+                       spec: ProxmoxNicSpec) -> bool:
+    """
+        Report whether parsed NIC fields carry the configuration ``spec``
+        asks for (model, bridge, VLAN tag and firewall flag).
+
+        :param fields: The fields from :func:`parse_nic_config`.
+        :param spec: The requested :class:`ProxmoxNicSpec`.
+
+        :returns: ``True`` when every requested field matches.
+    """
+    wanted_tag = None
+    if spec.vlan_tag is not None:
+        wanted_tag = str(spec.vlan_tag)
+    wanted_firewall = "1" if spec.firewall is True else "0"
+
+    rtnval = (fields.get("model", None) == spec.model
+              and fields.get("bridge", None) == spec.bridge
+              and fields.get("tag", None) == wanted_tag
+              and fields.get("firewall", "0") == wanted_firewall)
+    return rtnval
+
+
+_SIZE_UNITS_IN_GIB = {"K": 1.0 / (1024 * 1024), "M": 1.0 / 1024,
+                      "G": 1.0, "T": 1024.0}
+
+
+def parse_disk_config(*, value: str) -> Tuple[Optional[str], Optional[float]]:
+    """
+        Parse a stored Proxmox disk value into its storage and size.
+
+        Proxmox stores an allocated disk as ``[file=]<storage>:<volume>,
+        size=<n><K|M|G|T>[,...]``.
+
+        :param value: The stored disk value.
+
+        :returns: ``(storage, size_gib)``; either is ``None`` when the
+            value does not carry it (a pass-through device, a CD-ROM ...).
+    """
+    storage: Optional[str] = None
+    size_gib: Optional[float] = None
+
+    tokens = str(value).split(",")
+    volume = tokens[0].strip()
+    if volume.startswith("file="):
+        volume = volume[len("file="):]
+    if ":" in volume:
+        storage = volume.split(":", 1)[0]
+
+    for token in tokens[1:]:
+        token = token.strip()
+        if token.startswith("size="):
+            size_text = token[len("size="):]
+            unit = size_text[-1:].upper()
+            number = size_text
+            factor = 1.0 / (1024 * 1024 * 1024)
+            if unit in _SIZE_UNITS_IN_GIB:
+                number = size_text[:-1]
+                factor = _SIZE_UNITS_IN_GIB[unit]
+            try:
+                size_gib = float(number) * factor
+            except ValueError:
+                size_gib = None
+
+    rtnval = (storage, size_gib)
     return rtnval
 
 
@@ -120,11 +239,10 @@ class QemuGroup(RestApiGroup):
                                    str(source_vmid), "clone"])
         response = client.request(method="POST", leaf=leaf,
                                   form_body=spec.to_params(), aspects=aspects)
-        # A clone may land on a different target node.
-        landing_node = node_name
-        if spec.target_node is not None:
-            landing_node = spec.target_node
-        rtnval = build_task_handle(client=client, node_name=landing_node,
+        # The clone worker runs on the node the request was sent to, even
+        # when the clone lands on spec.target_node; build_task_handle polls
+        # the node named in the UPID.
+        rtnval = build_task_handle(client=client, node_name=node_name,
                                    response=response, action="clone vm")
         return rtnval
 
@@ -274,7 +392,9 @@ class QemuGroup(RestApiGroup):
                    ) -> Optional[ProxmoxTaskHandle]:
         """
             Destroy a virtual machine.  A request that targets an absent
-            vmid succeeds as a no-op and returns ``None``.
+            vmid (HTTP 404, or Proxmox's "Configuration file ... does not
+            exist" for this vmid) succeeds as a no-op and returns ``None``;
+            every other failure raises.
 
             :param node_name: The node hosting the VM.
             :param vmid: The numeric VM identifier.
@@ -295,7 +415,8 @@ class QemuGroup(RestApiGroup):
         if response.status_code == 404:
             rtnval: Optional[ProxmoxTaskHandle] = None
             return rtnval
-        if response.status_code == 500 and "does not exist" in response.text:
+        if is_missing_guest_config(response=response,
+                                   config_dir="qemu-server", vmid=vmid):
             rtnval = None
             return rtnval
 
@@ -336,24 +457,35 @@ class QemuGroup(RestApiGroup):
         """
             Set the cloud-init custom user-data reference on a VM config.
 
+            NOT SUPPORTED: this always raises without contacting Proxmox.
+            The ``cicustom`` reference points at a snippet file, and the
+            Proxmox VE API offers no way to write one
+            (:meth:`StorageGroup.upload_snippet` fails for the same reason),
+            so custom cloud-init user-data has no supported delivery route
+            through this client yet.  Use the built-in cloud-init options
+            (``set_ip_config`` ...) until a supported route lands.
+
             :param node_name: The node hosting the VM.
             :param vmid: The numeric VM identifier.
-            :param user_data: The ``cicustom`` config value referencing an
-                uploaded cloud-init user snippet.
+            :param user_data: The ``cicustom`` config value referencing a
+                cloud-init user snippet.
             :param aspects: Behaviour control for the call.
 
-            :returns: ``None``.
+            :returns: Never returns.
 
-            :raises: :class:`SemanticError` when arguments are invalid.
+            :raises: :class:`NotImplementedError` always.
         """
-        require_node_name(node_name=node_name)
-        require_vmid(vmid=vmid)
-        if user_data is None or len(user_data) == 0:
-            raise SemanticError("'user_data' must be a non-empty string.")
-
-        self._update_config(node_name=node_name, vmid=vmid,
-                             changes={"cicustom": user_data}, aspects=aspects)
-        return
+        err_msg_lines = ["ProxmoxClient.qemu.set_cloud_init_user_data is "
+                         "not supported."]
+        err_msg_lines.append("REASON: custom cloud-init user-data needs a "
+                             "snippet file, and the Proxmox VE API has no "
+                             "endpoint that writes one (storage upload "
+                             "accepts only iso, vztmpl and import content).")
+        err_msg_lines.append("NODE: {}".format(node_name))
+        err_msg_lines.append("VMID: {}".format(vmid))
+        err_msg_lines.append("CICUSTOM: {}".format(user_data))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise NotImplementedError(err_msg)
 
     def set_tags(self, *, node_name: str, vmid: int, tags: List[str],
                  aspects: AspectsProxmox = DEFAULT_PROXMOX_ASPECTS) -> bool:
@@ -434,7 +566,15 @@ class QemuGroup(RestApiGroup):
                     aspects: AspectsProxmox = DEFAULT_PROXMOX_ASPECTS) -> bool:
         """
             Attach a virtual disk to a VM.  When the slot already carries
-            the requested config the call is a no-op (idempotent contract).
+            the requested disk the call is a no-op (idempotent contract).
+
+            ``<storage>:<size>`` is Proxmox's syntax to allocate a NEW
+            volume, while the stored config holds the allocated volume
+            (``<storage>:vm-<vmid>-disk-<n>,size=<n>G``).  An occupied slot
+            is therefore parsed: same storage and same size (or no size
+            recorded) means the disk is present.  An occupied slot holding a
+            different disk raises instead of being overwritten, because a
+            PUT would detach the existing volume and allocate a new one.
 
             :param node_name: The node hosting the VM.
             :param vmid: The numeric VM identifier.
@@ -443,6 +583,9 @@ class QemuGroup(RestApiGroup):
 
             :returns: ``True`` when a config change was issued, ``False``
                 when the slot was already in shape.
+
+            :raises: :class:`ProxmoxSlotConflictError` when the slot holds a
+                different disk.
         """
         require_node_name(node_name=node_name)
         require_vmid(vmid=vmid)
@@ -450,9 +593,28 @@ class QemuGroup(RestApiGroup):
         config = self._get_config(node_name=node_name, vmid=vmid,
                                   aspects=aspects)
         desired_value = spec.to_config_value()
-        if config.get(spec.slot, None) == desired_value:
+        existing_value = config.get(spec.slot, None)
+        if existing_value == desired_value:
             rtnval = False
             return rtnval
+
+        if existing_value is not None:
+            storage, size_gib = parse_disk_config(value=existing_value)
+            same_storage = storage == spec.storage
+            same_size = size_gib is None or abs(size_gib - spec.size_gb) < 1e-6
+            if same_storage is True and same_size is True:
+                rtnval = False
+                return rtnval
+
+            err_msg_lines = ["VM disk slot is already occupied by a "
+                             "different disk."]
+            err_msg_lines.append("NODE: {}".format(node_name))
+            err_msg_lines.append("VMID: {}".format(vmid))
+            err_msg_lines.append("SLOT: {}".format(spec.slot))
+            err_msg_lines.append("EXISTING: {}".format(existing_value))
+            err_msg_lines.append("REQUESTED: {}".format(desired_value))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ProxmoxSlotConflictError(err_msg)
 
         self._update_config(node_name=node_name, vmid=vmid,
                              changes={spec.slot: desired_value},
@@ -497,6 +659,11 @@ class QemuGroup(RestApiGroup):
             carries the requested config the call is a no-op (idempotent
             contract).
 
+            The stored value (``<model>=<mac>,bridge=...``) is parsed and
+            compared field by field (model, bridge, VLAN tag, firewall).
+            When the slot must be rewritten, its existing MAC address is
+            kept so the guest's interface identity does not change.
+
             :param node_name: The node hosting the VM.
             :param vmid: The numeric VM identifier.
             :param spec: The :class:`ProxmoxNicSpec` describing the NIC.
@@ -512,9 +679,14 @@ class QemuGroup(RestApiGroup):
                                   aspects=aspects)
         desired_value = spec.to_config_value()
         existing_value = config.get(spec.slot, None)
-        if existing_value is not None and desired_value in str(existing_value):
-            rtnval = False
-            return rtnval
+        if existing_value is not None:
+            fields = parse_nic_config(value=existing_value)
+            if nic_config_matches(fields=fields, spec=spec) is True:
+                rtnval = False
+                return rtnval
+            desired_value = spec.to_config_value(
+                macaddr=fields.get("macaddr", None)
+            )
 
         self._update_config(node_name=node_name, vmid=vmid,
                              changes={spec.slot: desired_value},

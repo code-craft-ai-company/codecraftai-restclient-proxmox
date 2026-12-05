@@ -20,8 +20,8 @@ from ccai.restclient.proxmox.aspectsproxmox import (
     AspectsProxmox, DEFAULT_PROXMOX_ASPECTS
 )
 from ccai.restclient.proxmox.apigroups.groupsupport import (
-    compose_leaf, extract_data, extract_data_list, require_node_name,
-    require_vmid
+    compose_leaf, extract_data, extract_data_list, is_missing_guest_config,
+    require_node_name, require_vmid
 )
 from ccai.restclient.proxmox.apigroups.qemugroup import build_task_handle
 from ccai.restclient.proxmox.model.proxmoxcontainerstatus import (
@@ -160,7 +160,9 @@ class LxcGroup(RestApiGroup):
                           ) -> Optional[ProxmoxTaskHandle]:
         """
             Destroy an LXC container.  A request that targets an absent
-            vmid succeeds as a no-op and returns ``None``.
+            vmid (HTTP 404, or Proxmox's "Configuration file ... does not
+            exist" for this vmid) succeeds as a no-op and returns ``None``;
+            every other failure raises.
 
             :param node_name: The node hosting the container.
             :param vmid: The numeric container identifier.
@@ -181,7 +183,8 @@ class LxcGroup(RestApiGroup):
         if response.status_code == 404:
             rtnval: Optional[ProxmoxTaskHandle] = None
             return rtnval
-        if response.status_code == 500 and "does not exist" in response.text:
+        if is_missing_guest_config(response=response, config_dir="lxc",
+                                   vmid=vmid):
             rtnval = None
             return rtnval
 
