@@ -14,13 +14,19 @@ __credits__ = []
 
 
 import os
+import re
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 from requests import Response
 
-from ccai.errors.exceptions import SemanticError
+from ccai.errors.exceptions import HttpOtherCodeError, SemanticError
+from ccai.errors.raising import raise_for_http_status
+
+from ccai.restclient.proxmox.exceptions.proxmoxresponseerror import (
+    ProxmoxResponseError
+)
 
 
 API_BASE = "/api2/json"
@@ -111,25 +117,37 @@ def require_vmid(*, vmid: int) -> None:
 
 def raise_for_status(*, response: Response, action: str) -> None:
     """
-        Raise a descriptive :class:`SemanticError` for a non-2xx response.
+        Raise the standard ``ccai.errors`` HTTP error for a non-2xx response.
+
+        A non-2xx answer is a remote run-time failure (VM locked, storage
+        full, node offline ...), not API misuse, so it is raised as the
+        same :class:`http.client.HTTPException` family the sibling REST
+        clients use (for example :class:`HttpInternalServerError` for a
+        500), via :func:`ccai.errors.raising.raise_for_http_status`.
 
         :param response: The :class:`Response` to inspect.
         :param action: A short description of the attempted action.
 
         :returns: ``None``.
 
-        :raises: :class:`SemanticError` when the status is not 2xx.
+        :raises: An ``Http*Error`` from :mod:`ccai.errors.exceptions` when
+            the status is not 2xx.
     """
     status = response.status_code
     if 200 <= status < 300:
         return
 
-    err_msg_lines = ["Proxmox VE API call failed: {}.".format(action)]
+    context = "Proxmox VE API call failed: {}.".format(action)
+    raise_for_http_status(status, response.text, response.url,
+                          context=context)
+
+    # raise_for_http_status only raises for >= 300; a non-2xx status below
+    # 200 is still a failure of this call.
+    err_msg_lines = [context]
     err_msg_lines.append("STATUS: {}".format(status))
-    err_msg_lines.append("RESPONSE:")
-    err_msg_lines.append(response.text)
+    err_msg_lines.append("URL: {}".format(response.url))
     err_msg = os.linesep.join(err_msg_lines)
-    raise SemanticError(err_msg)
+    raise HttpOtherCodeError(err_msg)
 
 
 def extract_data(*, response: Response, action: str) -> Any:
@@ -146,7 +164,8 @@ def extract_data(*, response: Response, action: str) -> Any:
         :returns: The unwrapped ``data`` value (dict, list, scalar, or
             ``None``).
 
-        :raises: :class:`SemanticError` when the response is not 2xx or the
+        :raises: An ``Http*Error`` when the response is not 2xx (see
+            :func:`raise_for_status`); :class:`ProxmoxResponseError` when the
             body is not a JSON object.
     """
     raise_for_status(response=response, action=action)
@@ -160,13 +179,13 @@ def extract_data(*, response: Response, action: str) -> Any:
         err_msg_lines.append("RESPONSE:")
         err_msg_lines.append(response.text)
         err_msg = os.linesep.join(err_msg_lines)
-        raise SemanticError(err_msg) from None
+        raise ProxmoxResponseError(err_msg) from None
 
     if not isinstance(payload, dict):
         err_msg_lines = ["Proxmox VE response envelope was not an object."]
         err_msg_lines.append("ACTION: {}".format(action))
         err_msg = os.linesep.join(err_msg_lines)
-        raise SemanticError(err_msg)
+        raise ProxmoxResponseError(err_msg)
 
     rtnval = payload.get("data", None)
     return rtnval
@@ -193,4 +212,53 @@ def extract_data_list(*, response: Response, action: str) -> List[Dict[str, Any]
                 rtnval.append(entry)
         return rtnval
 
+    return rtnval
+
+
+def upid_node_name(*, upid: str) -> Optional[str]:
+    """
+        Return the node name carried by a Proxmox UPID.
+
+        A UPID has the form ``UPID:<node>:<pid>:<pstart>:<starttime>:<type>:
+        <id>:<user>:``; the task log, and so the task-status endpoint, lives
+        on ``<node>``.
+
+        :param upid: The UPID string.
+
+        :returns: The node name, or ``None`` when ``upid`` is not a
+            parseable UPID.
+    """
+    rtnval: Optional[str] = None
+    if isinstance(upid, str):
+        fields = upid.split(":")
+        if len(fields) >= 3 and fields[0] == "UPID" and len(fields[1]) > 0:
+            rtnval = fields[1]
+    return rtnval
+
+
+def is_missing_guest_config(*, response: Response, config_dir: str,
+                            vmid: int) -> bool:
+    """
+        Report whether a failed DELETE says that the guest itself does not
+        exist.
+
+        Proxmox VE answers a DELETE of an unknown guest with HTTP 500 and
+        ``Configuration file 'nodes/<node>/<config_dir>/<vmid>.conf' does not
+        exist``.  Other "does not exist" failures (a storage referenced by
+        the guest, for example) are real failures and do not match.
+
+        :param response: The DELETE :class:`Response`.
+        :param config_dir: ``qemu-server`` for VMs, ``lxc`` for containers.
+        :param vmid: The guest identifier.
+
+        :returns: ``True`` when the response reports the guest config as
+            missing.
+    """
+    pattern = r"Configuration file '[^']*/{}/{}\.conf' does not exist".format(
+        re.escape(config_dir), int(vmid)
+    )
+    rtnval = False
+    if response.status_code == 500:
+        if re.search(pattern, response.text) is not None:
+            rtnval = True
     return rtnval

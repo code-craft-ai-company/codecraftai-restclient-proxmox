@@ -12,6 +12,8 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import os
+
 from typing import List
 
 from ccai.restclient.base.restapigroup import RestApiGroup
@@ -22,7 +24,7 @@ from ccai.restclient.proxmox.aspectsproxmox import (
 from ccai.errors.exceptions import SemanticError
 
 from ccai.restclient.proxmox.apigroups.groupsupport import (
-    compose_leaf, extract_data_list, raise_for_status, require_node_name
+    compose_leaf, extract_data_list, require_node_name
 )
 from ccai.restclient.proxmox.model.proxmoxstorage import ProxmoxStorage
 
@@ -105,32 +107,30 @@ class StorageGroup(RestApiGroup):
         """
             Upload a cloud-init snippet file to a Proxmox storage.
 
+            NOT SUPPORTED: this always raises without contacting Proxmox.
+            The Proxmox VE upload endpoint
+            (``POST /nodes/<node>/storage/<storage>/upload``) accepts only
+            ``iso``, ``vztmpl`` and ``import`` content as a multipart file
+            upload, and no other API endpoint writes a snippets file.  The
+            request this method used to send was always rejected.
+
             :param node_name: The node the storage lives on.
             :param storage: The storage pool name.
             :param filename: The snippet filename to write.
             :param content: The snippet body.
             :param aspects: Behaviour control for the call.
 
-            :returns: The Proxmox volume id of the uploaded snippet.
+            :returns: Never returns.
 
-            :raises: :class:`SemanticError` when arguments are invalid.
+            :raises: :class:`NotImplementedError` always.
         """
-        require_node_name(node_name=node_name)
-        if storage is None or len(storage) == 0:
-            raise SemanticError("'storage' must be a non-empty string.")
-        if filename is None or len(filename) == 0:
-            raise SemanticError("'filename' must be a non-empty string.")
-        if content is None or len(content) == 0:
-            raise SemanticError("'content' must be a non-empty string.")
-
-        client = self.client
-        leaf = compose_leaf(parts=["nodes", node_name, "storage", storage,
-                                   "upload"])
-        form_body = {"content": "snippets", "filename": filename,
-                     "data": content}
-        response = client.request(method="POST", leaf=leaf,
-                                  form_body=form_body, aspects=aspects)
-        raise_for_status(response=response, action="upload snippet")
-
-        rtnval = "{}:snippets/{}".format(storage, filename)
-        return rtnval
+        err_msg_lines = ["ProxmoxClient.storage.upload_snippet is not "
+                         "supported."]
+        err_msg_lines.append("REASON: the Proxmox VE API cannot write snippet "
+                             "files; storage upload accepts only iso, vztmpl "
+                             "and import content.")
+        err_msg_lines.append("NODE: {}".format(node_name))
+        err_msg_lines.append("STORAGE: {}".format(storage))
+        err_msg_lines.append("FILENAME: {}".format(filename))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise NotImplementedError(err_msg)

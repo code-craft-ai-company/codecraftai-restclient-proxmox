@@ -16,7 +16,7 @@ __credits__ = []
 from ccai import testbase
 
 
-from ccai.errors.exceptions import SemanticError
+from ccai.errors.exceptions import HttpInternalServerError, SemanticError
 
 from ccai.restclient.proxmox.specs.proxmoxvmclonespec import ProxmoxVmCloneSpec
 from ccai.restclient.proxmox.specs.proxmoxdiskspec import ProxmoxDiskSpec
@@ -246,17 +246,18 @@ def test_firewall_add_rule_is_idempotent(client, requests_mock):
 
 
 @testbase.attach.parameter(create_proxmox_requests_mock, identifier="requests_mock")
-def test_http_error_reclassified_as_semantic_error(client, requests_mock):
+def test_http_error_raised_as_standard_http_error(client, requests_mock):
     """
-        A non-2xx response from a read endpoint is reclassified into a
-        descriptive :class:`SemanticError`.
+        A non-2xx response from a read endpoint raises the standard
+        ``ccai.errors`` HTTP error (a remote failure, not API misuse; D23
+        MYT-449), here :class:`HttpInternalServerError` for a 500.
     """
     requests_mock.get(
         "{}/api2/json/nodes".format(PROXMOX_BASE),
         status_code=500, text="internal server error",
     )
 
-    with testbase.raises(SemanticError):
+    with testbase.raises(HttpInternalServerError):
         client.nodes.list()
 
 

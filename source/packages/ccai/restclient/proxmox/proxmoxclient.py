@@ -16,7 +16,7 @@ __credits__ = []
 import os
 import time
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from requests import Response, Session
 
@@ -69,7 +69,7 @@ class ProxmoxClient(RestClientBase):
         behaviour-modifying decorators are used.
     """
 
-    VERIFY_CERTIFICATE = False
+    VERIFY_CERTIFICATE = True
 
     def __init__(self, *, credential: Any, host: str,
                  port: int = PROXMOX_DEFAULT_PORT,
@@ -82,9 +82,9 @@ class ProxmoxClient(RestClientBase):
                 exposing ``token_id`` and ``secret``).
             :param host: The Proxmox host name or address.
             :param port: The API port (defaults to 8006).
-            :param verify_certificate: Optional TLS verification override;
-                Proxmox lab clusters commonly use self-signed certificates,
-                so verification defaults to ``False``.
+            :param verify_certificate: Optional TLS verification override.
+                Verification defaults to ``True``; pass ``False`` explicitly
+                only for a lab cluster with a self-signed certificate.
             :param aspects: Default :class:`AspectsProxmox` applied when a
                 call omits an explicit aspects argument.
 
@@ -117,6 +117,10 @@ class ProxmoxClient(RestClientBase):
         self._ticket: Optional[str] = None
         self._csrf_token: Optional[str] = None
         self._ticket_minted_at: float = 0.0
+
+        # The authentication material the cached ``self._session`` was built
+        # with; the session is reused while it is unchanged.
+        self._session_auth: Optional[Tuple[str, str]] = None
 
         self._cluster = ClusterGroup(self)
         self._nodes = NodesGroup(self)
@@ -267,9 +271,14 @@ class ProxmoxClient(RestClientBase):
     def _authenticated_session(self, *,
                                aspects: AspectsProxmox) -> Session:
         """
-            Build a :class:`Session` carrying current authentication
+            Return a :class:`Session` carrying current authentication
             material, transparently re-minting the ticket when it nears
             expiry.
+
+            The session is built once and reused while the authentication
+            material is unchanged (always for an API token; until the
+            ticket is re-minted for ticket auth, when the old session is
+            closed and replaced).  ``aspects.session`` takes precedence.
 
             :param aspects: Behaviour-control aspects supplying the ticket
                 refresh margin.
@@ -286,15 +295,18 @@ class ProxmoxClient(RestClientBase):
 
         # API-token authentication — no ticket exchange, no CSRF token.
         if password is None and token_id is not None and secret is not None:
-            session = Session()
-            session.verify = self._verify_certificate
             auth_value = "PVEAPIToken={}={}".format(token_id, secret)
-            session.headers.update({
-                "Authorization": auth_value,
-                "Accept": "application/json",
-            })
-            self._session = session
-            rtnval = session
+            session_auth = ("token", auth_value)
+            if self._session is None or self._session_auth != session_auth:
+                session = Session()
+                session.verify = self._verify_certificate
+                session.headers.update({
+                    "Authorization": auth_value,
+                    "Accept": "application/json",
+                })
+                self._replace_session(session=session,
+                                      session_auth=session_auth)
+            rtnval = self._session
             return rtnval
 
         # Ticket authentication — exchange username/password for a ticket.
@@ -306,15 +318,37 @@ class ProxmoxClient(RestClientBase):
         if ticket_stale is True:
             self._mint_ticket(aspects=aspects)
 
-        session = Session()
-        session.verify = self._verify_certificate
-        session.headers.update({
-            "Accept": "application/json",
-        })
-        session.cookies.set("PVEAuthCookie", self._ticket)
-        self._session = session
-        rtnval = session
+        session_auth = ("ticket", self._ticket)
+        if self._session is None or self._session_auth != session_auth:
+            session = Session()
+            session.verify = self._verify_certificate
+            session.headers.update({
+                "Accept": "application/json",
+            })
+            session.cookies.set("PVEAuthCookie", self._ticket)
+            self._replace_session(session=session, session_auth=session_auth)
+        rtnval = self._session
         return rtnval
+
+    def _replace_session(self, *, session: Session,
+                         session_auth: Tuple[str, str]) -> None:
+        """
+            Install a newly built authenticated session, closing the one it
+            replaces when this client built it (a caller-supplied
+            ``aspects.session`` is never closed).
+
+            :param session: The new :class:`Session`.
+            :param session_auth: The authentication material it carries.
+
+            :returns: ``None``.
+        """
+        previous = self._session
+        previous_built_here = self._session_auth is not None
+        self._session = session
+        self._session_auth = session_auth
+        if previous is not None and previous_built_here is True:
+            previous.close()
+        return
 
     def _mint_ticket(self, *, aspects: AspectsProxmox) -> None:
         """
