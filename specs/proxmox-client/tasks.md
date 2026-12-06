@@ -27,6 +27,7 @@
 - [x] 14. Implement `LxcGroup.create/start/stop/destroy` with idempotent destroy.
 - [x] 15. Implement `FirewallGroup.list_vm_rules/add_vm_rule/delete_vm_rule` with idempotency.
 - [x] 16. Implement `TasksGroup.get_status` consumed by `ProxmoxTaskHandle.wait`.
+- [x] 16a. Implement `StorageGroup.list_storage_content/delete_volume/upload_iso`, `QemuGroup.get_vm_config/update_vm_config/update_vm_config_async`, `FirewallGroup.get_vm_firewall_options/set_vm_firewall_options` (W10).
 
 ## Waiters
 

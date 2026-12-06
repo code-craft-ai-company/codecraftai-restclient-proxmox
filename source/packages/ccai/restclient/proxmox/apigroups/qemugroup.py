@@ -26,7 +26,8 @@ from ccai.restclient.proxmox.aspectsproxmox import (
 )
 from ccai.restclient.proxmox.apigroups.groupsupport import (
     compose_leaf, extract_data, extract_data_list, is_missing_guest_config,
-    raise_for_status, require_node_name, require_vmid, upid_node_name
+    raise_for_status, require_form_body, require_node_name, require_vmid,
+    upid_node_name
 )
 from ccai.restclient.proxmox.exceptions.proxmoxresponseerror import (
     ProxmoxResponseError
@@ -73,6 +74,36 @@ def build_task_handle(*, client: Any, node_name: str,
         task_node = node_name
 
     rtnval = ProxmoxTaskHandle(upid=upid, node_name=task_node, client=client)
+    return rtnval
+
+
+def build_optional_task_handle(*, client: Any, node_name: str,
+                               response: Any, action: str
+                               ) -> Optional[ProxmoxTaskHandle]:
+    """
+        Build a :class:`ProxmoxTaskHandle` for an endpoint that answers
+        either with a UPID (work continues in a task) or with
+        ``data: null`` (the work finished within the call).
+
+        :param client: The owning :class:`ProxmoxClient`.
+        :param node_name: The node the request was sent to.
+        :param response: The :class:`requests.Response` from the call.
+        :param action: A short description of the attempted action.
+
+        :returns: A :class:`ProxmoxTaskHandle` bound to the returned UPID,
+            or ``None`` when the response carried ``data: null``.
+
+        :raises: An ``Http*Error`` when the response is not 2xx;
+            :class:`ProxmoxResponseError` when ``data`` is neither ``null``
+            nor a UPID string.
+    """
+    data = extract_data(response=response, action=action)
+    if data is None:
+        rtnval: Optional[ProxmoxTaskHandle] = None
+        return rtnval
+
+    rtnval = build_task_handle(client=client, node_name=node_name,
+                               response=response, action=action)
     return rtnval
 
 
@@ -722,6 +753,106 @@ class QemuGroup(RestApiGroup):
         self._update_config(node_name=node_name, vmid=vmid,
                              changes={"delete": nic_slot}, aspects=aspects)
         rtnval = True
+        return rtnval
+
+    def get_vm_config(self, *, node_name: str, vmid: int,
+                      aspects: AspectsProxmox = DEFAULT_PROXMOX_ASPECTS
+                      ) -> Dict[str, Any]:
+        """
+            Read a VM's configuration
+            (``GET /nodes/<node>/qemu/<vmid>/config``).
+
+            The values are returned as Proxmox sends them: property strings
+            such as ``net0`` and ``scsi0`` are not parsed.
+
+            :param node_name: The node hosting the VM.
+            :param vmid: The numeric VM identifier.
+            :param aspects: Behaviour control for the call.
+
+            :returns: The config dictionary (empty when Proxmox returns no
+                object).
+
+            :raises: :class:`SemanticError` when arguments are invalid; an
+                ``Http*Error`` when Proxmox answers with a non-2xx status.
+        """
+        require_node_name(node_name=node_name)
+        require_vmid(vmid=vmid)
+
+        rtnval = self._get_config(node_name=node_name, vmid=vmid,
+                                  aspects=aspects)
+        return rtnval
+
+    def update_vm_config(self, *, node_name: str, vmid: int,
+                         changes: Dict[str, Any],
+                         aspects: AspectsProxmox = DEFAULT_PROXMOX_ASPECTS
+                         ) -> None:
+        """
+            Set VM configuration keys synchronously
+            (``PUT /nodes/<node>/qemu/<vmid>/config``).
+
+            ``changes`` is sent form-encoded as given, so values use the
+            Proxmox wire form (``1``/``0`` for booleans, property strings
+            for devices).  The Proxmox keys ``delete`` (a comma-separated
+            list of keys to remove) and ``digest`` may be included.  Values
+            never appear in error messages.  Proxmox refuses a synchronous
+            update that would start a long-running task (allocating a new
+            disk, for example); use :meth:`update_vm_config_async` for those.
+
+            :param node_name: The node hosting the VM.
+            :param vmid: The numeric VM identifier.
+            :param changes: The config keys to set.
+            :param aspects: Behaviour control for the call.
+
+            :returns: ``None``.
+
+            :raises: :class:`SemanticError` when arguments are invalid; an
+                ``Http*Error`` when Proxmox answers with a non-2xx status.
+        """
+        require_node_name(node_name=node_name)
+        require_vmid(vmid=vmid)
+        require_form_body(name="changes", value=changes)
+
+        self._update_config(node_name=node_name, vmid=vmid, changes=changes,
+                            aspects=aspects)
+        return
+
+    def update_vm_config_async(self, *, node_name: str, vmid: int,
+                               changes: Dict[str, Any],
+                               aspects: AspectsProxmox = DEFAULT_PROXMOX_ASPECTS
+                               ) -> Optional[ProxmoxTaskHandle]:
+        """
+            Set VM configuration keys asynchronously
+            (``POST /nodes/<node>/qemu/<vmid>/config``).
+
+            ``changes`` is encoded as in :meth:`update_vm_config`.  Proxmox
+            starts a task when the change needs one (allocating a disk, for
+            example) and otherwise applies the change within the call.
+
+            :param node_name: The node hosting the VM.
+            :param vmid: The numeric VM identifier.
+            :param changes: The config keys to set.
+            :param aspects: Behaviour control for the call.
+
+            :returns: A :class:`ProxmoxTaskHandle` for the update task, or
+                ``None`` when Proxmox applied the change without a task.
+
+            :raises: :class:`SemanticError` when arguments are invalid; an
+                ``Http*Error`` when Proxmox answers with a non-2xx status;
+                :class:`ProxmoxResponseError` when the answer is neither a
+                UPID nor ``null``.
+        """
+        require_node_name(node_name=node_name)
+        require_vmid(vmid=vmid)
+        require_form_body(name="changes", value=changes)
+
+        client = self.client
+        leaf = compose_leaf(parts=["nodes", node_name, "qemu", str(vmid),
+                                   "config"])
+        response = client.request(method="POST", leaf=leaf, form_body=changes,
+                                  aspects=aspects)
+        rtnval = build_optional_task_handle(client=client, node_name=node_name,
+                                            response=response,
+                                            action="update vm config (async)")
         return rtnval
 
     def wait_for_power_state(self, *, node_name: str, vmid: int,

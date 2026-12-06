@@ -12,7 +12,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from ccai.restclient.base.restapigroup import RestApiGroup
 
@@ -20,8 +20,8 @@ from ccai.restclient.proxmox.aspectsproxmox import (
     AspectsProxmox, DEFAULT_PROXMOX_ASPECTS
 )
 from ccai.restclient.proxmox.apigroups.groupsupport import (
-    compose_leaf, extract_data_list, raise_for_status, require_node_name,
-    require_vmid
+    compose_leaf, extract_data, extract_data_list, raise_for_status,
+    require_form_body, require_node_name, require_vmid
 )
 from ccai.restclient.proxmox.model.proxmoxfirewallrule import (
     ProxmoxFirewallRule
@@ -33,8 +33,9 @@ from ccai.restclient.proxmox.specs.proxmoxfirewallrulespec import (
 
 class FirewallGroup(RestApiGroup):
     """
-        :class:`FirewallGroup` exposes the Proxmox VE per-VM firewall-rule
-        endpoints — list, add, and delete.  Add is idempotent by rule-tuple
+        :class:`FirewallGroup` exposes the Proxmox VE per-VM firewall
+        endpoints — rule list, add, and delete, and the VM firewall options
+        (enable flag, default policies).  Add is idempotent by rule-tuple
         identity; delete is idempotent on an unknown position.
     """
 
@@ -151,3 +152,70 @@ class FirewallGroup(RestApiGroup):
         raise_for_status(response=response, action="delete vm firewall rule")
         rtnval = True
         return rtnval
+
+    def get_vm_firewall_options(self, *, node_name: str, vmid: int,
+                                aspects: AspectsProxmox = DEFAULT_PROXMOX_ASPECTS
+                                ) -> Dict[str, Any]:
+        """
+            Read a VM's firewall options
+            (``GET /nodes/<node>/qemu/<vmid>/firewall/options``).
+
+            :param node_name: The node hosting the VM.
+            :param vmid: The numeric VM identifier.
+            :param aspects: Behaviour control for the call.
+
+            :returns: The options dictionary as Proxmox returns it
+                (``enable``, ``policy_in``, ``policy_out`` ...; empty when
+                Proxmox returns no object).
+
+            :raises: :class:`SemanticError` when arguments are invalid; an
+                ``Http*Error`` when Proxmox answers with a non-2xx status.
+        """
+        require_node_name(node_name=node_name)
+        require_vmid(vmid=vmid)
+
+        client = self.client
+        leaf = compose_leaf(parts=["nodes", node_name, "qemu", str(vmid),
+                                   "firewall", "options"])
+        response = client.request(method="GET", leaf=leaf, aspects=aspects)
+        data = extract_data(response=response,
+                            action="get vm firewall options")
+
+        rtnval: Dict[str, Any] = data if isinstance(data, dict) else {}
+        return rtnval
+
+    def set_vm_firewall_options(self, *, node_name: str, vmid: int,
+                                options: Dict[str, Any],
+                                aspects: AspectsProxmox = DEFAULT_PROXMOX_ASPECTS
+                                ) -> None:
+        """
+            Set a VM's firewall options
+            (``PUT /nodes/<node>/qemu/<vmid>/firewall/options``).
+
+            ``options`` is sent form-encoded as given, so values use the
+            Proxmox wire form (``1``/``0`` for booleans, ``ACCEPT``/``DROP``/
+            ``REJECT`` for policies).  Keys not named are left unchanged;
+            the Proxmox ``delete`` key resets the listed options.
+
+            :param node_name: The node hosting the VM.
+            :param vmid: The numeric VM identifier.
+            :param options: The options to set (``enable``, ``policy_in``,
+                ``policy_out`` ...).
+            :param aspects: Behaviour control for the call.
+
+            :returns: ``None``.
+
+            :raises: :class:`SemanticError` when arguments are invalid; an
+                ``Http*Error`` when Proxmox answers with a non-2xx status.
+        """
+        require_node_name(node_name=node_name)
+        require_vmid(vmid=vmid)
+        require_form_body(name="options", value=options)
+
+        client = self.client
+        leaf = compose_leaf(parts=["nodes", node_name, "qemu", str(vmid),
+                                   "firewall", "options"])
+        response = client.request(method="PUT", leaf=leaf, form_body=options,
+                                  aspects=aspects)
+        raise_for_status(response=response, action="set vm firewall options")
+        return
