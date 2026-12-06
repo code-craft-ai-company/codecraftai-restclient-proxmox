@@ -15,8 +15,9 @@ __credits__ = []
 
 import os
 import re
+import uuid
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from requests import Response
@@ -113,6 +114,127 @@ def require_vmid(*, vmid: int) -> None:
     if vmid <= 0:
         raise SemanticError("'vmid' must be a positive integer.")
     return
+
+
+def require_name(*, name: str, value: str) -> None:
+    """
+        Validate a required string argument (a storage name, a volume id).
+
+        :param name: The argument name, used in the error message.
+        :param value: The value to check.
+
+        :returns: ``None``.
+
+        :raises: :class:`SemanticError` when ``value`` is not a non-empty
+            string.
+    """
+    if not isinstance(value, str) or len(value) == 0:
+        err_msg = "'{}' must be a non-empty string.".format(name)
+        raise SemanticError(err_msg)
+    return
+
+
+def require_form_body(*, name: str, value: Dict[str, Any]) -> None:
+    """
+        Validate a dictionary of form fields sent as a write-call body.
+
+        The error names the argument and the offending key only: form
+        values can carry secrets (``cipassword`` in a VM config, for
+        example) and never appear in the message.
+
+        :param name: The argument name, used in the error message.
+        :param value: The form fields to check.
+
+        :returns: ``None``.
+
+        :raises: :class:`SemanticError` when ``value`` is not a non-empty
+            dict with non-empty string keys.
+    """
+    if not isinstance(value, dict) or len(value) == 0:
+        err_msg = "'{}' must be a non-empty dict of form fields.".format(name)
+        raise SemanticError(err_msg)
+    for key in value.keys():
+        if not isinstance(key, str) or len(key) == 0:
+            err_msg_lines = ["'{}' keys must be non-empty strings.".format(
+                name
+            )]
+            err_msg_lines.append("KEY: {!r}".format(key))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SemanticError(err_msg)
+    return
+
+
+# Characters that cannot appear in an uploaded file name: path separators,
+# the multipart header quote, and line breaks / NUL that would end the
+# Content-Disposition header.
+_UPLOAD_FILENAME_FORBIDDEN = ("/", "\\", "\"", "\r", "\n", "\x00")
+
+
+def require_upload_filename(*, filename: str) -> None:
+    """
+        Validate the file name of a storage upload.
+
+        :param filename: The file name the volume is stored under.
+
+        :returns: ``None``.
+
+        :raises: :class:`SemanticError` when ``filename`` is empty, is
+            ``.`` or ``..``, or contains a path separator, a double quote,
+            a line break or NUL.
+    """
+    require_name(name="filename", value=filename)
+    if filename in (".", ".."):
+        raise SemanticError("'filename' must name a file, not '.' or '..'.")
+    for forbidden in _UPLOAD_FILENAME_FORBIDDEN:
+        if forbidden in filename:
+            err_msg_lines = ["'filename' must be a bare file name."]
+            err_msg_lines.append("FILENAME: {!r}".format(filename))
+            err_msg_lines.append("FORBIDDEN: {!r}".format(forbidden))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SemanticError(err_msg)
+    return
+
+
+def encode_multipart_form(*, fields: Dict[str, str], file_field: str,
+                          filename: str, payload: bytes) -> Tuple[bytes, str]:
+    """
+        Build a ``multipart/form-data`` request body carrying plain fields
+        and one file.
+
+        The boundary is random and is re-drawn in the (practically
+        impossible) case that it occurs in the payload.  ``filename`` must
+        already have passed :func:`require_upload_filename`.
+
+        :param fields: Plain form fields (name to value).
+        :param file_field: The form-field name of the file part.
+        :param filename: The file name sent in the file part.
+        :param payload: The file content.
+
+        :returns: ``(body, content_type)`` where ``content_type`` carries
+            the boundary.
+    """
+    boundary = "ccai-{}".format(uuid.uuid4().hex)
+    while boundary.encode("ascii") in payload:
+        boundary = "ccai-{}".format(uuid.uuid4().hex)
+
+    parts: List[bytes] = []
+    for field_name, field_value in fields.items():
+        field_part = ("--{}\r\nContent-Disposition: form-data; "
+                      "name=\"{}\"\r\n\r\n{}\r\n").format(boundary, field_name,
+                                                          field_value)
+        parts.append(field_part.encode("utf-8"))
+
+    file_header = ("--{}\r\nContent-Disposition: form-data; name=\"{}\"; "
+                   "filename=\"{}\"\r\nContent-Type: application/octet-stream"
+                   "\r\n\r\n").format(boundary, file_field, filename)
+    parts.append(file_header.encode("utf-8"))
+    parts.append(bytes(payload))
+    parts.append("\r\n--{}--\r\n".format(boundary).encode("ascii"))
+
+    body = b"".join(parts)
+    content_type = "multipart/form-data; boundary={}".format(boundary)
+    rtnval = (body, content_type)
+    return rtnval
 
 
 def raise_for_status(*, response: Response, action: str) -> None:

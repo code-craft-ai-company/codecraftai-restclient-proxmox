@@ -16,7 +16,7 @@ __credits__ = []
 import os
 import time
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Union
 
 from requests import Response, Session
 
@@ -222,7 +222,7 @@ class ProxmoxClient(RestClientBase):
 
     def request(self, *, method: str, leaf: str,
                 params: Optional[Dict[str, Any]] = None,
-                form_body: Optional[Dict[str, Any]] = None,
+                form_body: Optional[Union[Dict[str, Any], bytes]] = None,
                 headers: Optional[Dict[str, str]] = None,
                 aspects: AspectsProxmox = DEFAULT_PROXMOX_ASPECTS) -> Response:
         """
@@ -236,7 +236,9 @@ class ProxmoxClient(RestClientBase):
             :param method: HTTP method to invoke.
             :param leaf: API leaf path beginning with ``/api2/json``.
             :param params: Optional query-string parameters.
-            :param form_body: Optional form-encoded request body.
+            :param form_body: Optional form-encoded request body (a dict),
+                or a pre-encoded body (bytes) whose ``Content-Type`` is
+                passed in ``headers`` (the multipart ISO upload).
             :param headers: Optional additional request headers.
             :param aspects: Behaviour-control aspects for the call.
 

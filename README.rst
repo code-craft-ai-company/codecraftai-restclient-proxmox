@@ -14,8 +14,10 @@ Highlights
 
 - ``ProxmoxClient`` — a ``RestClientBase`` subclass handling ticket-based session auth and CSRF token management.
 - Cluster and inventory enumeration — cluster and node enumeration, network (bridge/VLAN) inspection, and storage pool enumeration.
+- Storage content — ``storage.list_storage_content`` (optional ``content`` filter), ``storage.delete_volume`` (the volume id is percent-encoded) and ``storage.upload_iso`` (multipart ``content=iso`` upload from bytes); delete and upload return a ``ProxmoxTaskHandle``, or ``None`` when Proxmox finished without a task.
+- Raw VM configuration — ``qemu.get_vm_config``, ``qemu.update_vm_config`` (synchronous ``PUT``) and ``qemu.update_vm_config_async`` (``POST``, returns a task handle or ``None``); values are sent form-encoded in Proxmox wire form.
 - VM and container lifecycle — create/clone/start/stop/reboot/destroy for both KVM VMs and LXC containers, plus disk and NIC management and template-based provisioning.
-- Firewall and async tasks — firewall rule management and async-task tracking via the ``UPID`` returned by Proxmox for long-running operations.
+- Firewall and async tasks — firewall rule management, VM firewall options (``firewall.get_vm_firewall_options`` / ``set_vm_firewall_options``), and async-task tracking via the ``UPID`` returned by Proxmox for long-running operations.
 - Aspects-driven transport — every behaviour-bearing call accepts ``aspects: AspectsRest = DEFAULT_PROXMOX_ASPECTS``; credentials enter as typed ``ProxmoxApiTokenCredential`` instances from ``codecraftai-credentials``.
 
 Repository Structure

@@ -114,6 +114,34 @@ Transport is REST on `RestClientBase`. Authentication uses
 2. Idempotent add by rule-tuple identity; idempotent delete on unknown
    position.
 
+### Requirement 8a: Storage Content, ISO Upload, VM Config and Firewall Options
+
+#### Acceptance Criteria
+
+1. WHEN the caller invokes `list_storage_content(node_name, storage, content, aspects)`
+   THE SYSTEM SHALL GET `/nodes/<node>/storage/<storage>/content`, sending
+   `content` as a query filter when given, and return
+   `ProxmoxStorageVolume` records.
+2. WHEN the caller invokes `delete_volume(node_name, storage, volid, aspects)`
+   THE SYSTEM SHALL DELETE `.../content/<volid>` with the volume id
+   percent-encoded as one segment, and return a `ProxmoxTaskHandle` (or
+   `None` when Proxmox answers `data: null`). Every failure raises.
+3. WHEN the caller invokes `upload_iso(node_name, storage, filename, payload, aspects)`
+   THE SYSTEM SHALL POST a multipart body (`content=iso`, file in the
+   `filename` field) to `.../storage/<storage>/upload` and return a
+   `ProxmoxTaskHandle` (or `None`). The payload SHALL NOT appear in any log
+   line or error message.
+4. WHEN the caller invokes `get_vm_config`, `update_vm_config` (PUT) or
+   `update_vm_config_async` (POST, returns a handle or `None`) THE SYSTEM
+   SHALL read or write `/nodes/<node>/qemu/<vmid>/config` with a
+   form-encoded body. Submitted values SHALL NOT appear in error messages.
+5. WHEN the caller invokes `get_vm_firewall_options` or
+   `set_vm_firewall_options` THE SYSTEM SHALL GET or PUT
+   `/nodes/<node>/qemu/<vmid>/firewall/options`.
+6. An empty or non-dict write body, an empty name, or an upload file name
+   with a path separator, quote or line break raises `SemanticError`
+   before any request is sent.
+
 ### Requirement 9: Track UPID Tasks
 
 #### Acceptance Criteria
